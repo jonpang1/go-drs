@@ -1,33 +1,22 @@
 package drs
 
-type (
-	UnitID               int
-	PropagationDirection int
-)
+type UnitID int
 
 const (
-	Forward PropagationDirection = iota
-	Backward
 	rateEps  = 1e-9
 	levelEps = 1e-9
+	timeEps  = 1e-12
 )
 
 type Node interface {
 	GetID() UnitID
 	GetName() string
 
-	GetTotalInputRate() float64
-	GetTotalOutputRate() float64
-	GetDesiredInputRate() float64
-	GetDesiredOutputRate() float64
-
 	SetInput(src UnitID, rate float64)
 	SetOutput(src UnitID, rate float64)
 
 	GetInputs() map[UnitID]float64
 	GetOutputs() map[UnitID]float64
-
-	Propagate(PropagationDirection)
 }
 
 type baseNode struct {

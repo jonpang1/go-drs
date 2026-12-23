@@ -3,8 +3,6 @@ package drs
 import (
 	"math"
 	"time"
-
-	"github.com/JensRantil/steps"
 )
 
 type CrossingDirection int
@@ -17,18 +15,15 @@ const (
 type ThresholdRule struct {
 	Level             float64
 	CrossingDirection CrossingDirection
-	Default           bool
 	Action            func(b *Buffer)
 }
 
 type Buffer struct {
 	baseNode
-	Level            float64
-	Capacity         float64
-	lastUpdate       time.Time
-	boundaryEventID  steps.EventID
-	hasBoundaryEvent bool
-	rules            []ThresholdRule
+	Level      float64
+	Capacity   float64
+	lastUpdate time.Time
+	rules      []ThresholdRule
 }
 
 func (s *Simulation) NewBuffer(name string, capacity, level float64) *Buffer {
@@ -39,33 +34,8 @@ func (s *Simulation) NewBuffer(name string, capacity, level float64) *Buffer {
 		Capacity:   capacity,
 		lastUpdate: s.Now,
 	}
-
-	// Add default propagation rules
-	// Default: If level is 0, output is minimized to equal at most input
-	// Default: If level is full, input is minimized to equal at most output
-	if s.flowMode == ModePropagate {
-		b.rules = append(b.rules, ThresholdRule{
-			Level:             0,
-			CrossingDirection: Falling,
-			Default:           true,
-			Action: func(buf *Buffer) {
-				buf.Propagate(Forward)
-			},
-		})
-
-		if b.Capacity != math.Inf(1) {
-			b.rules = append(b.rules, ThresholdRule{
-				Level:             capacity,
-				CrossingDirection: Rising,
-				Default:           true,
-				Action: func(buf *Buffer) {
-					buf.Propagate(Backward)
-				},
-			})
-		}
-	}
-
 	s.nodes[id] = b
+	s.dirty = true
 	return b
 }
 
@@ -91,121 +61,56 @@ func (b *Buffer) UpdateLevel() {
 	}
 }
 
-func (b *Buffer) GetDesiredInputRate() float64 {
-	b.UpdateLevel()
-	if b.Level >= b.Capacity-levelEps {
-		return b.GetTotalOutputRate()
-	} else {
-		return math.Inf(1)
-	}
-}
-
-func (b *Buffer) GetDesiredOutputRate() float64 {
-	b.UpdateLevel()
-	if b.Level <= levelEps {
-		return b.GetTotalInputRate()
-	} else {
-		return math.Inf(1)
-	}
-}
-
 func (b *Buffer) AddThresholdRule(level float64, dir CrossingDirection, action func(b *Buffer)) {
 	b.rules = append(b.rules, ThresholdRule{
 		Level:             level,
 		CrossingDirection: dir,
-		Default:           false,
 		Action:            action,
 	})
-	b.scheduleBoundaryEvent()
+	b.sim.dirty = true
 }
 
-func (b *Buffer) Propagate(direction PropagationDirection) {
-	b.UpdateLevel()
-	if direction == Forward && b.Level <= levelEps {
-		target := b.GetTotalInputRate()
-		for output, cur := range b.outputs {
-			if math.Abs(cur-target) > rateEps {
-				b.sim.SetFlow(b.id, output, target)
-			}
-		}
-	} else if direction == Backward && b.Level >= b.Capacity-levelEps {
-		target := b.GetTotalOutputRate()
-		for input, cur := range b.inputs {
-			if math.Abs(cur-target) > rateEps {
-				b.sim.SetFlow(input, b.id, target)
-			}
-		}
-	}
-
-	b.scheduleBoundaryEvent()
-}
-
-func (b *Buffer) scheduleBoundaryEvent() {
-	if b.hasBoundaryEvent {
-		b.sim.Cancel(b.boundaryEventID)
-		b.hasBoundaryEvent = false
-	}
-
+func (b *Buffer) nextCrossing() (dt float64, dir CrossingDirection, rules []ThresholdRule, ok bool) {
 	netRate := b.GetTotalInputRate() - b.GetTotalOutputRate()
 	if math.Abs(netRate) <= rateEps {
-		return
+		return 0, Rising, nil, false
 	}
 
-	dir := Falling
+	dir = Falling
+	boundary := 0.0
 	if netRate > 0 {
 		dir = Rising
+		boundary = b.Capacity
 	}
-	nextDt := math.Inf(1)
 
-	for _, r := range b.rules {
+	// Start with the built-in physical boundary.
+	dt = math.Inf(1)
+	delta := boundary - b.Level
+	if (dir == Rising && delta > levelEps) || (dir == Falling && delta < -levelEps) {
+		dt = delta / netRate
+	}
+
+	// Check custom threshold rules.
+	for i := range b.rules {
+		r := &b.rules[i]
 		if r.CrossingDirection != dir {
 			continue
 		}
-		if dir == Rising && r.Level > b.Level+levelEps {
-			if dt := (r.Level - b.Level) / netRate; dt < nextDt {
-				nextDt = dt
-			}
-		} else if dir == Falling && r.Level < b.Level-levelEps {
-			if dt := (b.Level - r.Level) / (-netRate); dt < nextDt {
-				nextDt = dt
-			}
+		delta := r.Level - b.Level
+		if (dir == Rising && delta <= levelEps) || (dir == Falling && delta >= -levelEps) {
+			continue
+		}
+		t := delta / netRate
+		if t < dt-timeEps {
+			dt = t
+			rules = append(rules[:0], *r)
+		} else if math.Abs(t-dt) <= timeEps {
+			rules = append(rules, *r)
 		}
 	}
 
-	if math.IsInf(nextDt, 1) {
-		return
+	if math.IsInf(dt, 1) {
+		return 0, dir, nil, false
 	}
-
-	delay := time.Duration(nextDt * float64(time.Second))
-	b.boundaryEventID = b.sim.Schedule(steps.Event{
-		When: b.sim.Now.Add(delay),
-		Action: func(s *steps.Simulation) {
-			b.hasBoundaryEvent = false
-			b.onBoundaryReached(dir)
-		},
-	})
-	b.hasBoundaryEvent = true
-}
-
-func (b *Buffer) onBoundaryReached(dir CrossingDirection) {
-	b.UpdateLevel()
-
-	var custom, defaults []func(*Buffer)
-	for _, r := range b.rules {
-		if r.CrossingDirection == dir && math.Abs(b.Level-r.Level) <= levelEps {
-			if r.Default {
-				defaults = append(defaults, r.Action)
-			} else {
-				custom = append(custom, r.Action)
-			}
-		}
-	}
-
-	toRun := custom
-	if len(toRun) == 0 {
-		toRun = defaults
-	}
-	for _, action := range toRun {
-		action(b)
-	}
+	return dt, dir, rules, true
 }

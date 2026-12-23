@@ -1,6 +1,7 @@
 package drs
 
 import (
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -19,10 +20,14 @@ func ExampleSimulation() {
 	tank := sim.NewBuffer("Tank", 100, 0)
 	output := sim.NewConstraint("Output stream", 100)
 
+	sim.Connect(source, tank)
+	sim.Connect(tank, output)
+
 	sim.SetFlow(source.GetID(), tank.GetID(), 10)
 	sim.SetFlow(tank.GetID(), output.GetID(), 5)
 
-	sim.RunFor(60 * time.Second)
+	sim.RunFor(10 * time.Second)
+	fmt.Println("Tank level:", tank.GetLevel())
 }
 
 func TestBasicFillAndDrain(t *testing.T) {
@@ -31,6 +36,9 @@ func TestBasicFillAndDrain(t *testing.T) {
 	source := sim.NewConstraint("Source", 100)
 	tank := sim.NewBuffer("Tank", 100, 0)
 	output := sim.NewConstraint("Sink", 100)
+
+	sim.Connect(source, tank)
+	sim.Connect(tank, output)
 
 	// Override the default full rule (which throttles input to match output)
 	// with a custom shutoff rule
